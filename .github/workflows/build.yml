@@ -1,0 +1,111 @@
+name: Build and Publish Container Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  schedule:
+    # Weekly rebuild to pick up Debian base image security updates
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  PLATFORMS: linux/amd64,linux/arm64
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve registry, image name, and helper version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_SERVER_URL}" = "https://github.com" ]; then
+            REGISTRY="ghcr.io"
+          else
+            REGISTRY="${GITHUB_SERVER_URL#https://}"
+            REGISTRY="${REGISTRY#http://}"
+            REGISTRY="${REGISTRY%/}"
+          fi
+
+          IMAGE_NAME="$(echo "${REGISTRY}/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          HELPER_VERSION="$(sed -n 's/^ARG SIGNING_HELPER_VERSION=//p' Dockerfile | head -n1 | tr -d '\r')"
+          HELPER_MINOR="$(echo "${HELPER_VERSION}" | awk -F. '{print $1 "." $2}')"
+
+          if [ -z "${HELPER_VERSION}" ]; then
+            echo "Failed to parse SIGNING_HELPER_VERSION from Dockerfile" >&2
+            exit 1
+          fi
+
+          TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR}"
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            TAGS="${TAGS},${IMAGE_NAME}:latest"
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            GIT_TAG="${GITHUB_REF#refs/tags/v}"
+            if [ "${GIT_TAG}" != "${HELPER_VERSION}" ] && [ "${GIT_TAG}" != "${HELPER_MINOR}" ]; then
+              TAGS="${TAGS},${IMAGE_NAME}:${GIT_TAG}"
+            fi
+          fi
+
+          {
+            echo "registry=${REGISTRY}"
+            echo "image=${IMAGE_NAME}"
+            echo "helper_version=${HELPER_VERSION}"
+            echo "tags=${TAGS}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU
+        if: github.event_name != 'pull_request'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local image for smoke testing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: aws-signing-helper:smoke
+
+      - name: Smoke test image
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$(docker run --rm --read-only --tmpfs /tmp aws-signing-helper:smoke version)"
+          echo "Helper version output: ${OUT}"
+          echo "${OUT}" | grep -F "${{ steps.meta.outputs.helper_version }}"
+
+      - name: Log in to container registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.meta.outputs.registry }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.REGISTRY_TOKEN || github.token }}
+
+      - name: Build and push multi-arch image
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}

@@ -1,0 +1,25 @@
+FROM debian:trixie-slim
+
+ARG TARGETARCH=amd64
+ARG SIGNING_HELPER_VERSION=1.8.6
+
+LABEL org.opencontainers.image.title="aws-signing-helper" \
+      org.opencontainers.image.description="Slim container image for the AWS IAM Roles Anywhere signing helper with automatic PEM chain splitting" \
+      org.opencontainers.image.version="${SIGNING_HELPER_VERSION}" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
+    && case "${TARGETARCH}" in \
+         amd64) HELPER_ARCH="X86_64" ;; \
+         arm64) HELPER_ARCH="Aarch64" ;; \
+         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "https://rolesanywhere.amazonaws.com/releases/${SIGNING_HELPER_VERSION}/${HELPER_ARCH}/Linux/Amzn2023/aws_signing_helper" \
+         -o /usr/local/bin/aws_signing_helper \
+    && chmod +x /usr/local/bin/aws_signing_helper \
+    && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
+
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && chmod +x /usr/local/bin/entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
