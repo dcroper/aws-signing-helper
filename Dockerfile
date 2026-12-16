@@ -1,6 +1,7 @@
 FROM debian:trixie-slim
 
 ARG TARGETARCH=amd64
+# renovate: datasource=github-releases depName=aws/rolesanywhere-credential-helper
 ARG SIGNING_HELPER_VERSION=1.8.6
 
 LABEL org.opencontainers.image.title="aws-signing-helper" \

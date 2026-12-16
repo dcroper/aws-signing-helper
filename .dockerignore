@@ -4,6 +4,7 @@
 .gitattributes
 README.md
 LICENSE
+renovate.json
 *.crt
 *.key
 *.pem
