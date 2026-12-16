@@ -2,7 +2,7 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 ARG TARGETARCH=amd64
 # renovate: datasource=github-releases depName=aws/rolesanywhere-credential-helper
-ARG SIGNING_HELPER_VERSION=1.8.6
+ARG SIGNING_HELPER_VERSION=1.8.7
 
 LABEL org.opencontainers.image.title="aws-signing-helper" \
       org.opencontainers.image.description="Slim container image for the AWS IAM Roles Anywhere signing helper with automatic PEM chain splitting" \
