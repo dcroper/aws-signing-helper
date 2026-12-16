@@ -20,9 +20,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
-env:
-  PLATFORMS: linux/amd64,linux/arm64
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -33,17 +30,22 @@ jobs:
       - name: Resolve registry, image name, and helper version
         id: meta
         shell: bash
+        env:
+          BUILD_PLATFORMS: ${{ vars.BUILD_PLATFORMS }}
         run: |
           set -euo pipefail
 
           if [ "${GITHUB_SERVER_URL}" = "https://github.com" ]; then
             REGISTRY="ghcr.io"
+            DEFAULT_PLATFORMS="linux/amd64,linux/arm64"
           else
             REGISTRY="${GITHUB_SERVER_URL#https://}"
             REGISTRY="${REGISTRY#http://}"
             REGISTRY="${REGISTRY%/}"
+            DEFAULT_PLATFORMS="linux/amd64"
           fi
 
+          PLATFORMS="${BUILD_PLATFORMS:-${DEFAULT_PLATFORMS}}"
           IMAGE_NAME="$(echo "${REGISTRY}/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           HELPER_VERSION="$(sed -n 's/^ARG SIGNING_HELPER_VERSION=//p' Dockerfile | head -n1 | tr -d '\r')"
           HELPER_MINOR="$(echo "${HELPER_VERSION}" | awk -F. '{print $1 "." $2}')"
@@ -66,13 +68,14 @@ jobs:
 
           {
             echo "registry=${REGISTRY}"
+            echo "platforms=${PLATFORMS}"
             echo "image=${IMAGE_NAME}"
             echo "helper_version=${HELPER_VERSION}"
             echo "tags=${TAGS}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Set up QEMU
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && contains(steps.meta.outputs.platforms, ',')
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
@@ -102,12 +105,12 @@ jobs:
           username: ${{ vars.REGISTRY_USERNAME || github.actor }}
           password: ${{ secrets.REGISTRY_TOKEN || github.token }}
 
-      - name: Build and push multi-arch image
+      - name: Build and push image
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: ${{ env.PLATFORMS }}
+          platforms: ${{ steps.meta.outputs.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
