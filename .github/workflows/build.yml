@@ -17,8 +17,8 @@ permissions:
   packages: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -55,14 +55,30 @@ jobs:
             exit 1
           fi
 
-          TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR}"
-          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
-            TAGS="${TAGS},${IMAGE_NAME}:latest"
-          fi
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            GIT_TAG="${GITHUB_REF#refs/tags/v}"
-            if [ "${GIT_TAG}" != "${HELPER_VERSION}" ] && [ "${GIT_TAG}" != "${HELPER_MINOR}" ]; then
-              TAGS="${TAGS},${IMAGE_NAME}:${GIT_TAG}"
+          SHOULD_PUSH="false"
+          TAGS=""
+          CHANNELS=""
+
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+              SHOULD_PUSH="true"
+              TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR},${IMAGE_NAME}:latest"
+              CHANNELS="${HELPER_VERSION},${HELPER_MINOR},latest"
+            elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              SHOULD_PUSH="true"
+              GIT_TAG="${GITHUB_REF#refs/tags/v}"
+              if [[ "${GIT_TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR}"
+                CHANNELS="${HELPER_VERSION},${HELPER_MINOR}"
+                if [ "${GIT_TAG}" != "${HELPER_VERSION}" ] && [ "${GIT_TAG}" != "${HELPER_MINOR}" ]; then
+                  TAGS="${TAGS},${IMAGE_NAME}:${GIT_TAG}"
+                  CHANNELS="${CHANNELS},${GIT_TAG}"
+                fi
+              else
+                # Pre-release tags only publish their exact tag/channel without touching stable channels
+                TAGS="${IMAGE_NAME}:${GIT_TAG}"
+                CHANNELS="${GIT_TAG}"
+              fi
             fi
           fi
 
@@ -72,33 +88,83 @@ jobs:
             echo "image=${IMAGE_NAME}"
             echo "helper_version=${HELPER_VERSION}"
             echo "tags=${TAGS}"
+            echo "channels=${CHANNELS}"
+            echo "should_push=${SHOULD_PUSH}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Set up QEMU
-        if: github.event_name != 'pull_request' && contains(steps.meta.outputs.platforms, ',')
+        if: steps.meta.outputs.should_push == 'true' && contains(steps.meta.outputs.platforms, ',')
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Build local image for smoke testing
+      - name: Build local linux/amd64 image for smoke testing
         uses: docker/build-push-action@v7
         with:
           context: .
+          platforms: linux/amd64
           load: true
           push: false
           tags: aws-signing-helper:smoke
 
-      - name: Smoke test image
+      - name: Smoke test image and entrypoint
         shell: bash
+        env:
+          HELPER_VERSION: ${{ steps.meta.outputs.helper_version }}
         run: |
           set -euo pipefail
+          sh -n entrypoint.sh
+
           OUT="$(docker run --rm --read-only --tmpfs /tmp aws-signing-helper:smoke version)"
           echo "Helper version output: ${OUT}"
-          echo "${OUT}" | grep -F "${{ steps.meta.outputs.helper_version }}"
+          echo "${OUT}" | grep -F "${HELPER_VERSION}"
+
+          # Verify self-update exits non-zero with container refusal message inside the image
+          SELF_RC=0
+          SELF_OUT="$(docker run --rm --read-only --tmpfs /tmp aws-signing-helper:smoke self-update 2>&1)" || SELF_RC=$?
+          if [ "${SELF_RC}" -eq 0 ]; then
+            echo "Expected self-update to fail inside container" >&2
+            exit 1
+          fi
+          echo "${SELF_OUT}" | grep -Fq "disabled inside containers"
+
+          # Verify PEM bundle splitting, last-wins config loading, and native TMPDIR cleanup
+          TEST_DIR="$(mktemp -d)"
+          TMP_SUBDIR="${TEST_DIR}/tmp"
+          mkdir -p "${TMP_SUBDIR}"
+          trap 'rm -rf "${TEST_DIR}"' EXIT
+          cp entrypoint.sh "${TEST_DIR}/aws-signing-helper"
+          chmod 755 "${TEST_DIR}/aws-signing-helper"
+          cat > "${TEST_DIR}/aws-signing-helper.bin" <<'EOF'
+          #!/bin/sh
+          printf '%s\n' "$@"
+          EOF
+          chmod 755 "${TEST_DIR}/aws-signing-helper.bin"
+          cat > "${TEST_DIR}/bundle.crt" <<'EOF'
+          -----BEGIN CERTIFICATE-----
+          TEVBRg==
+          -----END CERTIFICATE-----
+          -----BEGIN CERTIFICATE-----
+          SU5URVI=
+          -----END CERTIFICATE-----
+          EOF
+          cat > "${TEST_DIR}/aws-signing-helper.conf" <<EOF
+          AWS_SIGNING_HELPER_UPDATE_URL=https://example.invalid/pkg
+          AWS_SIGNING_HELPER_AUTO_UPDATE=true
+          AWS_SIGNING_HELPER_AUTO_UPDATE=false
+          CLIENT_CERT_BUNDLE=${TEST_DIR}/bundle.crt
+          EOF
+          SPLIT_OUT="$(TMPDIR="${TMP_SUBDIR}" "${TEST_DIR}/aws-signing-helper" credential-process --private-key=/dev/null)"
+          echo "${SPLIT_OUT}" | grep -q '^--certificate='
+          echo "${SPLIT_OUT}" | grep -q '^--intermediates='
+          if find "${TMP_SUBDIR}" -mindepth 1 | grep -q .; then
+            echo "Expected native one-shot CERT_TMP_DIR to be cleaned up" >&2
+            exit 1
+          fi
 
       - name: Log in to container registry
-        if: github.event_name != 'pull_request'
+        if: steps.meta.outputs.should_push == 'true'
         uses: docker/login-action@v4
         with:
           registry: ${{ steps.meta.outputs.registry }}
@@ -106,7 +172,7 @@ jobs:
           password: ${{ secrets.REGISTRY_TOKEN || github.token }}
 
       - name: Build and push image
-        if: github.event_name != 'pull_request'
+        if: steps.meta.outputs.should_push == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -116,3 +182,76 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Publish native binary bundle to Gitea Generic Package Registry
+        if: steps.meta.outputs.should_push == 'true' && github.server_url != 'https://github.com'
+        shell: bash
+        env:
+          PACKAGE_TOKEN: ${{ secrets.REGISTRY_TOKEN || github.token }}
+          CHANNELS: ${{ steps.meta.outputs.channels }}
+        run: |
+          set -euo pipefail
+
+          STAGE_DIR="$(mktemp -d)"
+          CID=""
+          cleanup() {
+            if [ -n "${CID}" ]; then
+              docker rm -f "${CID}" >/dev/null 2>&1 || true
+            fi
+            rm -rf "${STAGE_DIR}"
+          }
+          trap cleanup EXIT
+
+          CID="$(docker create aws-signing-helper:smoke)"
+          docker cp "${CID}:/usr/local/bin/aws-signing-helper.bin" "${STAGE_DIR}/aws-signing-helper-linux-amd64.bin"
+          docker cp "${CID}:/usr/local/bin/aws-signing-helper" "${STAGE_DIR}/aws-signing-helper.sh"
+          chmod 755 "${STAGE_DIR}/aws-signing-helper-linux-amd64.bin" "${STAGE_DIR}/aws-signing-helper.sh"
+
+          (
+            cd "${STAGE_DIR}"
+            sha256sum aws-signing-helper-linux-amd64.bin aws-signing-helper.sh > SHA256SUMS
+          )
+          cat "${STAGE_DIR}/SHA256SUMS"
+
+          PKG_NAME="$(echo "${GITHUB_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]')"
+          BASE_URL="${GITHUB_SERVER_URL%/}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/${PKG_NAME}"
+
+          if [ -z "${PACKAGE_TOKEN}" ]; then
+            echo "Error: PACKAGE_TOKEN is empty" >&2
+            exit 1
+          fi
+          case "${PACKAGE_TOKEN}" in
+            *\"*|*\\*|*$'\n'*|*$'\r'*)
+              echo "Error: PACKAGE_TOKEN contains invalid characters" >&2
+              exit 1
+              ;;
+          esac
+
+          curl_auth() {
+            printf 'header = "Authorization: token %s"\n' "${PACKAGE_TOKEN}" \
+              | curl --connect-timeout 10 --max-time 60 -K - "$@"
+          }
+
+          IFS=',' read -r -a CHANNEL_LIST <<< "${CHANNELS}"
+          for channel in "${CHANNEL_LIST[@]}"; do
+            [ -n "${channel}" ] || continue
+            REMOTE_SUMS="$(curl_auth -fsS "${BASE_URL}/${channel}/SHA256SUMS" 2>/dev/null || true)"
+            LOCAL_SUMS="$(cat "${STAGE_DIR}/SHA256SUMS")"
+            if [ -n "${REMOTE_SUMS}" ] && [ "${REMOTE_SUMS}" = "${LOCAL_SUMS}" ]; then
+              echo "Generic package channel '${channel}' already matches SHA256SUMS; skipping upload."
+              continue
+            fi
+
+            echo "Publishing generic package channel '${channel}'..."
+            for file in aws-signing-helper-linux-amd64.bin aws-signing-helper.sh SHA256SUMS; do
+              HTTP_DEL="$(curl_auth -sS -o /dev/null -w "%{http_code}" -X DELETE \
+                "${BASE_URL}/${channel}/${file}")"
+              if [ "${HTTP_DEL}" != "200" ] && [ "${HTTP_DEL}" != "204" ] && [ "${HTTP_DEL}" != "404" ]; then
+                echo "Unexpected HTTP ${HTTP_DEL} deleting ${channel}/${file}" >&2
+                exit 1
+              fi
+              curl_auth -fsS -X PUT \
+                --upload-file "${STAGE_DIR}/${file}" \
+                "${BASE_URL}/${channel}/${file}" >/dev/null
+            done
+          done

@@ -49,7 +49,7 @@ services:
       - AWS_EC2_METADATA_SERVICE_ENDPOINT=http://127.0.0.1:9911
 
   aws-signing-helper:
-    image: ghcr.io/<owner>/aws-signing-helper:1.8.6
+    image: ghcr.io/<owner>/aws-signing-helper:1.8.7
     restart: unless-stopped
     network_mode: "service:app"
     depends_on:
@@ -57,13 +57,15 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=1m
+    cap_drop:
+      - ALL
+    pids_limit: 64
     security_opt:
       - no-new-privileges:true
     environment:
       - TZ=UTC
     volumes:
-      - /etc/aws-creds/client.crt:/certs/client.crt:ro
-      - /etc/aws-creds/client.key:/certs/client.key:ro
+      - /etc/aws-creds:/certs:ro
     command:
       - serve
       - --port=9911
@@ -77,9 +79,8 @@ services:
 
 ```bash
 docker run --rm --read-only --tmpfs /tmp \
-  -v /etc/aws-creds/client.crt:/certs/client.crt:ro \
-  -v /etc/aws-creds/client.key:/certs/client.key:ro \
-  ghcr.io/<owner>/aws-signing-helper:1.8.6 \
+  -v /etc/aws-creds:/certs:ro \
+  ghcr.io/<owner>/aws-signing-helper:1.8.7 \
   credential-process \
   --private-key=/certs/client.key \
   --trust-anchor-arn="$AWS_TRUST_ANCHOR_ARN" \
@@ -90,8 +91,27 @@ docker run --rm --read-only --tmpfs /tmp \
 ### Check Helper Version
 
 ```bash
-docker run --rm ghcr.io/<owner>/aws-signing-helper:1.8.6 version
+docker run --rm ghcr.io/<owner>/aws-signing-helper:1.8.7 version
 ```
+
+---
+
+### Native Host Usage & Built-In Self-Update
+
+On non-container Linux hosts, install `aws-signing-helper.bin` alongside `entrypoint.sh` (renamed `aws-signing-helper`) in the same directory (e.g. `~/bin/`). When `AWS_SIGNING_HELPER_UPDATE_URL` is configured (either via environment variable or an `aws-signing-helper.conf` file next to the wrapper), `aws-signing-helper` automatically tracks the remote `SHA256SUMS` file and self-updates both the binary and wrapper before executing credential commands:
+
+```ini
+# ~/bin/aws-signing-helper.conf
+AWS_SIGNING_HELPER_UPDATE_URL=https://<gitea-host>/api/packages/<owner>/generic/aws-signing-helper/1.8
+AWS_SIGNING_HELPER_AUTO_UPDATE=true
+```
+
+- **Hash-tracked:** Compares local SHA-256 hashes of both `aws-signing-helper.bin` and the wrapper against `SHA256SUMS`, so repo wrapper updates for the same upstream version are picked up too.
+- **Safe & non-fatal:** Verifies SHA-256 and smoke-tests `version` in a temp directory before atomically swapping files; if the registry is unreachable, logs a warning to `stderr` and continues with the installed binary.
+- **Disabled in containers:** Self-update is hard-disabled inside container images (detected via `/etc/aws-signing-helper.container`, `/.dockerenv`, or `/run/.containerenv`) so immutable containers are always updated by pulling a newer image tag.
+- **Disable auto-update:** Set `AWS_SIGNING_HELPER_AUTO_UPDATE=false` in `aws-signing-helper.conf` or the environment.
+- **Token permissions:** If you store `AWS_SIGNING_HELPER_UPDATE_TOKEN` in `aws-signing-helper.conf`, set `chmod 600 aws-signing-helper.conf`.
+- **Manual update:** Run `aws-signing-helper self-update` anytime on native hosts.
 
 ---
 
@@ -99,9 +119,15 @@ docker run --rm ghcr.io/<owner>/aws-signing-helper:1.8.6 version
 
 | Name | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `CLIENT_CERT_BUNDLE` | Runtime env | `/certs/client.crt` | Path inside the container to the leaf or bundled PEM certificate |
+| `CLIENT_CERT_BUNDLE` | Runtime env / config | `/certs/client.crt` | Path to the leaf or bundled PEM certificate |
+| `AWS_SIGNING_HELPER_BIN` | Runtime env / config | *(auto-detected)* | Optional explicit path to `aws-signing-helper.bin` (defaults to sibling `aws-signing-helper.bin`, then `/usr/local/bin/aws-signing-helper.bin`) |
+| `AWS_SIGNING_HELPER_CONFIG` | Runtime env | `<script-dir>/aws-signing-helper.conf` | Optional path to a `KEY=VALUE` config file for native hosts |
+| `AWS_SIGNING_HELPER_UPDATE_URL` | Runtime env / config | *(unset)* | Base URL of a package channel hosting `SHA256SUMS`, `aws-signing-helper-linux-<arch>.bin`, and `aws-signing-helper.sh` |
+| `AWS_SIGNING_HELPER_AUTO_UPDATE` | Runtime env / config | `true` *(when URL set)* | Set to `false` to disable automatic self-update on credential invocations |
+| `AWS_SIGNING_HELPER_UPDATE_TOKEN` | Runtime env / config | *(unset)* | Optional Gitea token (`Authorization: token ...`) for private package registries |
+| `AWS_SIGNING_HELPER_UPDATE_ARCH` | Runtime env / config | *(auto from `uname -m`)* | Override target architecture (`amd64` or `arm64`) for self-update |
 | `TZ` | Runtime env | `UTC` | Container timezone (`tzdata` is included) |
-| `SIGNING_HELPER_VERSION` | Build arg | `1.8.6` | Upstream `aws_signing_helper` release version to install |
+| `SIGNING_HELPER_VERSION` | Build arg | `1.8.7` | Upstream `aws_signing_helper` release version to install |
 | `TARGETARCH` | Build arg | `amd64` | Target architecture (`amd64` or `arm64`, set automatically by Buildx) |
 
 ---
@@ -115,10 +141,11 @@ docker run --rm aws-signing-helper:local version
 
 ---
 
-## CI / Image Tags
+## CI / Image Tags & Native Packages
 
 The workflow in `.github/workflows/build.yml` runs on both **Gitea Actions** and **GitHub Actions** (publishing to the Gitea Container Registry or GHCR automatically):
 
-- Pushes to `main` and weekly scheduled security rebuilds publish `:<SIGNING_HELPER_VERSION>`, `:<MAJOR.MINOR>`, and `:latest`.
+- Pushes to `main` and weekly scheduled security rebuilds publish container tags `:<SIGNING_HELPER_VERSION>`, `:<MAJOR.MINOR>`, and `:latest`.
 - Git tags (`v*`) publish the tag version in addition to the helper version tags.
+- On **Gitea Actions**, non-PR builds also publish a native Linux `amd64` bundle (`aws-signing-helper-linux-amd64.bin`, `aws-signing-helper.sh`, and `SHA256SUMS`) to the Gitea Generic Package Registry under the same channels (`<SIGNING_HELPER_VERSION>`, `<MAJOR.MINOR>`, and `latest`), skipping upload when `SHA256SUMS` is unchanged so non-container hosts can track updates strictly by hash.
 - Pull requests build and smoke-test the image without pushing.

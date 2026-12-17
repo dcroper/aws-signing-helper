@@ -20,6 +20,19 @@
         "#\\s*renovate:\\s*datasource=(?<datasource>[^\\s]+)\\s+depName=(?<depName>[^\\s]+)\\s+ARG\\s+[A-Z0-9_]+_VERSION=\"?(?<currentValue>[^\\s\"]+)\"?"
       ],
       "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/(^|/)README\\.md$/"
+      ],
+      "matchStrings": [
+        "aws-signing-helper:(?<currentValue>\\d+\\.\\d+\\.\\d+)",
+        "`SIGNING_HELPER_VERSION`\\s*\\|\\s*Build arg\\s*\\|\\s*`(?<currentValue>\\d+\\.\\d+\\.\\d+)`"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "aws/rolesanywhere-credential-helper",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
     }
   ],
   "packageRules": [

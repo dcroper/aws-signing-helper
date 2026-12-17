@@ -16,11 +16,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
          *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
        esac \
     && curl -fsSL "https://rolesanywhere.amazonaws.com/releases/${SIGNING_HELPER_VERSION}/${HELPER_ARCH}/Linux/Amzn2023/aws_signing_helper" \
-         -o /usr/local/bin/aws_signing_helper \
-    && chmod +x /usr/local/bin/aws_signing_helper \
+         -o /usr/local/bin/aws-signing-helper.bin \
+    && chmod +x /usr/local/bin/aws-signing-helper.bin \
     && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh && chmod +x /usr/local/bin/entrypoint.sh
+COPY entrypoint.sh /usr/local/bin/aws-signing-helper
+RUN sed -i 's/\r$//' /usr/local/bin/aws-signing-helper \
+    && chmod +x /usr/local/bin/aws-signing-helper \
+    && touch /etc/aws-signing-helper.container
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# Cap Go scheduler threads so container runs safely under strict pids_limit on high-core hosts.
+ENV GOMAXPROCS=2
+
+ENTRYPOINT ["/usr/local/bin/aws-signing-helper"]
