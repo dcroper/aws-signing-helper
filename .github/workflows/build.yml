@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 concurrency:
@@ -48,9 +48,10 @@ jobs:
           PLATFORMS="${BUILD_PLATFORMS:-${DEFAULT_PLATFORMS}}"
           IMAGE_NAME="$(echo "${REGISTRY}/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           HELPER_VERSION="$(sed -n 's/^ARG SIGNING_HELPER_VERSION=//p' Dockerfile | head -n1 | tr -d '\r')"
+          HELPER_MAJOR="$(echo "${HELPER_VERSION}" | awk -F. '{print $1}')"
           HELPER_MINOR="$(echo "${HELPER_VERSION}" | awk -F. '{print $1 "." $2}')"
 
-          if [ -z "${HELPER_VERSION}" ]; then
+          if [ -z "${HELPER_VERSION}" ] || [ -z "${HELPER_MAJOR}" ] || [ -z "${HELPER_MINOR}" ]; then
             echo "Failed to parse SIGNING_HELPER_VERSION from Dockerfile" >&2
             exit 1
           fi
@@ -58,19 +59,22 @@ jobs:
           SHOULD_PUSH="false"
           TAGS=""
           CHANNELS=""
+          GH_RELEASES=""
 
           if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
             if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
               SHOULD_PUSH="true"
-              TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR},${IMAGE_NAME}:latest"
-              CHANNELS="${HELPER_VERSION},${HELPER_MINOR},latest"
+              TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR},${IMAGE_NAME}:${HELPER_MAJOR},${IMAGE_NAME}:latest"
+              CHANNELS="${HELPER_VERSION},${HELPER_MINOR},${HELPER_MAJOR},latest"
+              GH_RELEASES="channel-${HELPER_MAJOR},channel-${HELPER_MINOR}"
             elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
               SHOULD_PUSH="true"
               GIT_TAG="${GITHUB_REF#refs/tags/v}"
               if [[ "${GIT_TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR}"
-                CHANNELS="${HELPER_VERSION},${HELPER_MINOR}"
-                if [ "${GIT_TAG}" != "${HELPER_VERSION}" ] && [ "${GIT_TAG}" != "${HELPER_MINOR}" ]; then
+                TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR},${IMAGE_NAME}:${HELPER_MAJOR}"
+                CHANNELS="${HELPER_VERSION},${HELPER_MINOR},${HELPER_MAJOR}"
+                GH_RELEASES="v${GIT_TAG},channel-${HELPER_MAJOR},channel-${HELPER_MINOR}"
+                if [ "${GIT_TAG}" != "${HELPER_VERSION}" ] && [ "${GIT_TAG}" != "${HELPER_MINOR}" ] && [ "${GIT_TAG}" != "${HELPER_MAJOR}" ]; then
                   TAGS="${TAGS},${IMAGE_NAME}:${GIT_TAG}"
                   CHANNELS="${CHANNELS},${GIT_TAG}"
                 fi
@@ -78,6 +82,7 @@ jobs:
                 # Pre-release tags only publish their exact tag/channel without touching stable channels
                 TAGS="${IMAGE_NAME}:${GIT_TAG}"
                 CHANNELS="${GIT_TAG}"
+                GH_RELEASES="v${GIT_TAG}"
               fi
             fi
           fi
@@ -89,6 +94,7 @@ jobs:
             echo "helper_version=${HELPER_VERSION}"
             echo "tags=${TAGS}"
             echo "channels=${CHANNELS}"
+            echo "gh_releases=${GH_RELEASES}"
             echo "should_push=${SHOULD_PUSH}"
           } >> "${GITHUB_OUTPUT}"
 
@@ -254,4 +260,104 @@ jobs:
                 --upload-file "${STAGE_DIR}/${file}" \
                 "${BASE_URL}/${channel}/${file}" >/dev/null
             done
+          done
+
+      - name: Publish native binary bundle to GitHub Releases
+        if: steps.meta.outputs.should_push == 'true' && github.server_url == 'https://github.com'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_RELEASES: ${{ steps.meta.outputs.gh_releases }}
+          PLATFORMS: ${{ steps.meta.outputs.platforms }}
+          HELPER_VERSION: ${{ steps.meta.outputs.helper_version }}
+        run: |
+          set -euo pipefail
+
+          STAGE_DIR="$(mktemp -d)"
+          CIDS=()
+          cleanup() {
+            for cid in "${CIDS[@]:-}"; do
+              [ -n "${cid}" ] && docker rm -f "${cid}" >/dev/null 2>&1 || true
+            done
+            rm -rf "${STAGE_DIR}"
+          }
+          trap cleanup EXIT
+
+          ASSETS=()
+          CID_AMD64="$(docker create aws-signing-helper:smoke)"
+          CIDS+=("${CID_AMD64}")
+          docker cp "${CID_AMD64}:/usr/local/bin/aws-signing-helper.bin" "${STAGE_DIR}/aws-signing-helper-linux-amd64.bin"
+          docker cp "${CID_AMD64}:/usr/local/bin/aws-signing-helper" "${STAGE_DIR}/aws-signing-helper.sh"
+          chmod 755 "${STAGE_DIR}/aws-signing-helper-linux-amd64.bin" "${STAGE_DIR}/aws-signing-helper.sh"
+          ASSETS+=("aws-signing-helper-linux-amd64.bin")
+
+          if [[ ",${PLATFORMS}," == *",linux/arm64,"* ]]; then
+            docker buildx build --platform linux/arm64 --load -t aws-signing-helper:extract-arm64 .
+            CID_ARM64="$(docker create --platform linux/arm64 aws-signing-helper:extract-arm64)"
+            CIDS+=("${CID_ARM64}")
+            docker cp "${CID_ARM64}:/usr/local/bin/aws-signing-helper.bin" "${STAGE_DIR}/aws-signing-helper-linux-arm64.bin"
+            chmod 755 "${STAGE_DIR}/aws-signing-helper-linux-arm64.bin"
+            ASSETS+=("aws-signing-helper-linux-arm64.bin")
+          fi
+
+          ASSETS+=("aws-signing-helper.sh")
+
+          (
+            cd "${STAGE_DIR}"
+            sha256sum "${ASSETS[@]}" > SHA256SUMS
+          )
+          cat "${STAGE_DIR}/SHA256SUMS"
+          LOCAL_SUMS="$(cat "${STAGE_DIR}/SHA256SUMS")"
+
+          IFS=',' read -r -a RELEASE_LIST <<< "${GH_RELEASES}"
+          for rel_tag in "${RELEASE_LIST[@]}"; do
+            [ -n "${rel_tag}" ] || continue
+
+            REMOTE_SUMS="$(gh release download "${rel_tag}" --pattern SHA256SUMS --output - 2>/dev/null || true)"
+            if [ -n "${REMOTE_SUMS}" ] && [ "${REMOTE_SUMS}" = "${LOCAL_SUMS}" ]; then
+              echo "GitHub Release '${rel_tag}' already matches SHA256SUMS; skipping upload."
+              continue
+            fi
+
+            IS_ROLLING="false"
+            IS_PRERELEASE="false"
+            if [[ "${rel_tag}" == channel-* ]]; then
+              IS_ROLLING="true"
+              TITLE="Native Channel ${rel_tag#channel-} (aws_signing_helper ${HELPER_VERSION})"
+              NOTES="Rolling native binary bundle for channel \`${rel_tag#channel-}\` (upstream \`aws_signing_helper\` \`${HELPER_VERSION}\`, commit \`${GITHUB_SHA:0:7}\`)."
+              git tag -f "${rel_tag}" "${GITHUB_SHA}"
+              git push --force origin "refs/tags/${rel_tag}"
+            else
+              TITLE="${rel_tag} (aws_signing_helper ${HELPER_VERSION})"
+              NOTES="Native binary bundle for \`${rel_tag}\` (upstream \`aws_signing_helper\` \`${HELPER_VERSION}\`)."
+              if [[ ! "${rel_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                IS_PRERELEASE="true"
+              fi
+            fi
+
+            UPLOAD_PATHS=()
+            for asset in "${ASSETS[@]}"; do
+              UPLOAD_PATHS+=("${STAGE_DIR}/${asset}")
+            done
+
+            if gh release view "${rel_tag}" >/dev/null 2>&1; then
+              echo "Updating GitHub Release '${rel_tag}'..."
+              # Upload binaries/wrapper first, then SHA256SUMS last so readers never observe a mismatch.
+              gh release upload "${rel_tag}" "${UPLOAD_PATHS[@]}" --clobber
+              gh release upload "${rel_tag}" "${STAGE_DIR}/SHA256SUMS" --clobber
+              EDIT_ARGS=(--title "${TITLE}" --notes "${NOTES}")
+              if [ "${IS_ROLLING}" = "true" ]; then
+                EDIT_ARGS+=(--latest=false)
+              fi
+              gh release edit "${rel_tag}" "${EDIT_ARGS[@]}"
+            else
+              echo "Creating GitHub Release '${rel_tag}'..."
+              CREATE_ARGS=(--title "${TITLE}" --notes "${NOTES}")
+              if [ "${IS_ROLLING}" = "true" ]; then
+                CREATE_ARGS+=(--latest=false)
+              elif [ "${IS_PRERELEASE}" = "true" ]; then
+                CREATE_ARGS+=(--prerelease)
+              fi
+              gh release create "${rel_tag}" "${UPLOAD_PATHS[@]}" "${STAGE_DIR}/SHA256SUMS" "${CREATE_ARGS[@]}"
+            fi
           done

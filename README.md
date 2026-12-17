@@ -49,7 +49,7 @@ services:
       - AWS_EC2_METADATA_SERVICE_ENDPOINT=http://127.0.0.1:9911
 
   aws-signing-helper:
-    image: ghcr.io/<owner>/aws-signing-helper:1.8.7
+    image: ghcr.io/dcroper/aws-signing-helper:1.8.7
     restart: unless-stopped
     network_mode: "service:app"
     depends_on:
@@ -80,7 +80,7 @@ services:
 ```bash
 docker run --rm --read-only --tmpfs /tmp \
   -v /etc/aws-creds:/certs:ro \
-  ghcr.io/<owner>/aws-signing-helper:1.8.7 \
+  ghcr.io/dcroper/aws-signing-helper:1.8.7 \
   credential-process \
   --private-key=/certs/client.key \
   --trust-anchor-arn="$AWS_TRUST_ANCHOR_ARN" \
@@ -91,18 +91,18 @@ docker run --rm --read-only --tmpfs /tmp \
 ### Check Helper Version
 
 ```bash
-docker run --rm ghcr.io/<owner>/aws-signing-helper:1.8.7 version
+docker run --rm ghcr.io/dcroper/aws-signing-helper:1.8.7 version
 ```
 
 ---
 
 ### Native Host Usage & Built-In Self-Update
 
-On non-container Linux hosts, install `aws-signing-helper.bin` alongside `entrypoint.sh` (renamed `aws-signing-helper`) in the same directory (e.g. `~/bin/`). When `AWS_SIGNING_HELPER_UPDATE_URL` is configured (either via environment variable or an `aws-signing-helper.conf` file next to the wrapper), `aws-signing-helper` automatically tracks the remote `SHA256SUMS` file and self-updates both the binary and wrapper before executing credential commands:
+On non-container Linux hosts, install `aws-signing-helper.bin` alongside `entrypoint.sh` (renamed `aws-signing-helper`) in the same directory (e.g. `~/bin/`). By default on native hosts, `aws-signing-helper` tracks the GitHub Releases `channel-1` bundle (`https://github.com/dcroper/aws-signing-helper/releases/download/channel-1`, covering all `1.x` updates without jumping to `2.0`), or you can override the channel URL / disable auto-updates via environment variables or an `aws-signing-helper.conf` file next to the wrapper:
 
 ```ini
-# ~/bin/aws-signing-helper.conf
-AWS_SIGNING_HELPER_UPDATE_URL=https://<gitea-host>/api/packages/<owner>/generic/aws-signing-helper/1.8
+# ~/bin/aws-signing-helper.conf (optional — defaults to GitHub Releases channel-1)
+AWS_SIGNING_HELPER_UPDATE_URL=https://github.com/dcroper/aws-signing-helper/releases/download/channel-1.8
 AWS_SIGNING_HELPER_AUTO_UPDATE=true
 ```
 
@@ -122,8 +122,8 @@ AWS_SIGNING_HELPER_AUTO_UPDATE=true
 | `CLIENT_CERT_BUNDLE` | Runtime env / config | `/certs/client.crt` | Path to the leaf or bundled PEM certificate |
 | `AWS_SIGNING_HELPER_BIN` | Runtime env / config | *(auto-detected)* | Optional explicit path to `aws-signing-helper.bin` (defaults to sibling `aws-signing-helper.bin`, then `/usr/local/bin/aws-signing-helper.bin`) |
 | `AWS_SIGNING_HELPER_CONFIG` | Runtime env | `<script-dir>/aws-signing-helper.conf` | Optional path to a `KEY=VALUE` config file for native hosts |
-| `AWS_SIGNING_HELPER_UPDATE_URL` | Runtime env / config | *(unset)* | Base URL of a package channel hosting `SHA256SUMS`, `aws-signing-helper-linux-<arch>.bin`, and `aws-signing-helper.sh` |
-| `AWS_SIGNING_HELPER_AUTO_UPDATE` | Runtime env / config | `true` *(when URL set)* | Set to `false` to disable automatic self-update on credential invocations |
+| `AWS_SIGNING_HELPER_UPDATE_URL` | Runtime env / config | `https://github.com/dcroper/aws-signing-helper/releases/download/channel-1` | Base URL of a release/package channel hosting `SHA256SUMS`, `aws-signing-helper-linux-<arch>.bin`, and `aws-signing-helper.sh` (set empty `""` or `AUTO_UPDATE=false` to disable) |
+| `AWS_SIGNING_HELPER_AUTO_UPDATE` | Runtime env / config | `true` *(native hosts only)* | Set to `false` to disable automatic self-update on credential invocations |
 | `AWS_SIGNING_HELPER_UPDATE_TOKEN` | Runtime env / config | *(unset)* | Optional Gitea token (`Authorization: token ...`) for private package registries |
 | `AWS_SIGNING_HELPER_UPDATE_ARCH` | Runtime env / config | *(auto from `uname -m`)* | Override target architecture (`amd64` or `arm64`) for self-update |
 | `TZ` | Runtime env | `UTC` | Container timezone (`tzdata` is included) |
@@ -145,7 +145,8 @@ docker run --rm aws-signing-helper:local version
 
 The workflow in `.github/workflows/build.yml` runs on both **Gitea Actions** and **GitHub Actions** (publishing to the Gitea Container Registry or GHCR automatically):
 
-- Pushes to `main` and weekly scheduled security rebuilds publish container tags `:<SIGNING_HELPER_VERSION>`, `:<MAJOR.MINOR>`, and `:latest`.
-- Git tags (`v*`) publish the tag version in addition to the helper version tags.
-- On **Gitea Actions**, non-PR builds also publish a native Linux `amd64` bundle (`aws-signing-helper-linux-amd64.bin`, `aws-signing-helper.sh`, and `SHA256SUMS`) to the Gitea Generic Package Registry under the same channels (`<SIGNING_HELPER_VERSION>`, `<MAJOR.MINOR>`, and `latest`), skipping upload when `SHA256SUMS` is unchanged so non-container hosts can track updates strictly by hash.
+- Pushes to `main` and weekly scheduled security rebuilds publish container tags `:<SIGNING_HELPER_VERSION>`, `:<MAJOR.MINOR>`, `:<MAJOR>`, and `:latest`.
+- Git tags (`v*`) publish the tag version in addition to the helper version tags (pre-release tags only publish their exact tag).
+- On **GitHub Actions**, non-PR builds on `main` (and stable `v*` tags) also publish multi-arch native bundles (`aws-signing-helper-linux-amd64.bin`, `aws-signing-helper-linux-arm64.bin`, `aws-signing-helper.sh`, and `SHA256SUMS`) to rolling GitHub Releases (`channel-<MAJOR>`, `channel-<MAJOR.MINOR>`, plus exact `v*` tags), skipping upload when `SHA256SUMS` is unchanged.
+- On **Gitea Actions**, non-PR builds publish the Linux `amd64` native bundle (`aws-signing-helper-linux-amd64.bin`, `aws-signing-helper.sh`, and `SHA256SUMS`) to the Gitea Generic Package Registry under `<SIGNING_HELPER_VERSION>`, `<MAJOR.MINOR>`, `<MAJOR>`, and `latest`, skipping upload when `SHA256SUMS` is unchanged.
 - Pull requests build and smoke-test the image without pushing.

@@ -332,6 +332,12 @@ perform_self_update() {
 
 load_config
 
+# Default native host updates to GitHub Releases channel-1 (1.x) unless explicitly
+# configured via environment variable or aws-signing-helper.conf.
+if [ -z "${AWS_SIGNING_HELPER_UPDATE_URL+set}" ]; then
+  AWS_SIGNING_HELPER_UPDATE_URL="https://github.com/dcroper/aws-signing-helper/releases/download/channel-1"
+fi
+
 if [ "${1:-}" = "self-update" ]; then
   if is_container; then
     echo "Error: self-update is disabled inside containers; update the container image instead." >&2
