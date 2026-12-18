@@ -27,7 +27,6 @@
         "/(^|/)README\\.md$/"
       ],
       "matchStrings": [
-        "aws-signing-helper:(?<currentValue>\\d+\\.\\d+\\.\\d+)",
         "`SIGNING_HELPER_VERSION`\\s*\\|\\s*Build arg\\s*\\|\\s*`(?<currentValue>\\d+\\.\\d+\\.\\d+)`"
       ],
       "datasourceTemplate": "github-releases",

@@ -49,7 +49,7 @@ services:
       - AWS_EC2_METADATA_SERVICE_ENDPOINT=http://127.0.0.1:9911
 
   aws-signing-helper:
-    image: ghcr.io/dcroper/aws-signing-helper:1.8.7
+    image: ghcr.io/dcroper/aws-signing-helper:1
     restart: unless-stopped
     network_mode: "service:app"
     depends_on:
@@ -80,7 +80,7 @@ services:
 ```bash
 docker run --rm --read-only --tmpfs /tmp \
   -v /etc/aws-creds:/certs:ro \
-  ghcr.io/dcroper/aws-signing-helper:1.8.7 \
+  ghcr.io/dcroper/aws-signing-helper:1 \
   credential-process \
   --private-key=/certs/client.key \
   --trust-anchor-arn="$AWS_TRUST_ANCHOR_ARN" \
@@ -91,18 +91,18 @@ docker run --rm --read-only --tmpfs /tmp \
 ### Check Helper Version
 
 ```bash
-docker run --rm ghcr.io/dcroper/aws-signing-helper:1.8.7 version
+docker run --rm ghcr.io/dcroper/aws-signing-helper:1 version
 ```
 
 ---
 
 ### Native Host Usage & Built-In Self-Update
 
-On non-container Linux hosts, install `aws-signing-helper.bin` alongside `entrypoint.sh` (renamed `aws-signing-helper`) in the same directory (e.g. `~/bin/`). By default on native hosts, `aws-signing-helper` tracks the GitHub Releases `channel-1` bundle (`https://github.com/dcroper/aws-signing-helper/releases/download/channel-1`, covering all `1.x` updates without jumping to `2.0`), or you can override the channel URL / disable auto-updates via environment variables or an `aws-signing-helper.conf` file next to the wrapper:
+On non-container Linux hosts, install `aws-signing-helper.bin` alongside `entrypoint.sh` (renamed `aws-signing-helper`) in the same directory (e.g. `~/bin/`). By default on native hosts, `aws-signing-helper` reads [`channels.txt`](https://dcroper.github.io/aws-signing-helper/channels.txt) (`key=value`) from GitHub Pages to resolve the newest immutable release tag for channel `1` (tracking all backwards-compatible `1.x` releases without auto-jumping to `2.0`), then downloads and SHA-256 verifies the release assets. You can pin a narrower channel (e.g. `1.8` or `1.8.7`), point directly at a private registry URL (e.g. Gitea Generic Package), or disable auto-updates via environment variables or an `aws-signing-helper.conf` file next to the wrapper:
 
 ```ini
-# ~/bin/aws-signing-helper.conf (optional — defaults to GitHub Releases channel-1)
-AWS_SIGNING_HELPER_UPDATE_URL=https://github.com/dcroper/aws-signing-helper/releases/download/channel-1.8
+# ~/bin/aws-signing-helper.conf (optional — defaults to GitHub Pages channels.txt, channel 1)
+AWS_SIGNING_HELPER_CHANNEL=1
 AWS_SIGNING_HELPER_AUTO_UPDATE=true
 ```
 
@@ -122,12 +122,16 @@ AWS_SIGNING_HELPER_AUTO_UPDATE=true
 | `CLIENT_CERT_BUNDLE` | Runtime env / config | `/certs/client.crt` | Path to the leaf or bundled PEM certificate |
 | `AWS_SIGNING_HELPER_BIN` | Runtime env / config | *(auto-detected)* | Optional explicit path to `aws-signing-helper.bin` (defaults to sibling `aws-signing-helper.bin`, then `/usr/local/bin/aws-signing-helper.bin`) |
 | `AWS_SIGNING_HELPER_CONFIG` | Runtime env | `<script-dir>/aws-signing-helper.conf` | Optional path to a `KEY=VALUE` config file for native hosts |
-| `AWS_SIGNING_HELPER_UPDATE_URL` | Runtime env / config | `https://github.com/dcroper/aws-signing-helper/releases/download/channel-1` | Base URL of a release/package channel hosting `SHA256SUMS`, `aws-signing-helper-linux-<arch>.bin`, and `aws-signing-helper.sh` (set empty `""` or `AUTO_UPDATE=false` to disable) |
+| `AWS_SIGNING_HELPER_CHANNELS_URL` | Runtime env / config | `https://dcroper.github.io/aws-signing-helper/channels.txt` | Plain-text `key=value` channel manifest URL mapping channels (`1`, `1.8`, `1.8.7`, `latest`) to immutable release tags (ignored when `AWS_SIGNING_HELPER_UPDATE_URL` is set) |
+| `AWS_SIGNING_HELPER_CHANNEL` | Runtime env / config | `1` | Channel key to look up in `channels.txt` (`1`, `1.8`, `1.8.7`, `latest`) |
+| `AWS_SIGNING_HELPER_RELEASES_URL` | Runtime env / config | `https://github.com/dcroper/aws-signing-helper/releases/download` | Base download URL combined with the tag resolved from `channels.txt` |
+| `AWS_SIGNING_HELPER_UPDATE_URL` | Runtime env / config | *(unset)* | Optional direct base URL hosting `SHA256SUMS`, `aws-signing-helper-linux-<arch>.bin`, and `aws-signing-helper.sh` (e.g. a Gitea Generic Package channel; bypasses `channels.txt`) |
 | `AWS_SIGNING_HELPER_AUTO_UPDATE` | Runtime env / config | `true` *(native hosts only)* | Set to `false` to disable automatic self-update on credential invocations |
-| `AWS_SIGNING_HELPER_UPDATE_TOKEN` | Runtime env / config | *(unset)* | Optional Gitea token (`Authorization: token ...`) for private package registries |
+| `AWS_SIGNING_HELPER_UPDATE_TOKEN` | Runtime env / config | *(unset)* | Optional token (`Authorization: token ...`) sent over HTTPS only when `AWS_SIGNING_HELPER_UPDATE_URL` is explicitly set |
 | `AWS_SIGNING_HELPER_UPDATE_ARCH` | Runtime env / config | *(auto from `uname -m`)* | Override target architecture (`amd64` or `arm64`) for self-update |
 | `TZ` | Runtime env | `UTC` | Container timezone (`tzdata` is included) |
 | `SIGNING_HELPER_VERSION` | Build arg | `1.8.7` | Upstream `aws_signing_helper` release version to install |
+| `PKG_REV` | Build arg | `dev` | Packaging revision (`r1`, `r2`, ...) injected by CI for the full `org.opencontainers.image.version` OCI label (`1.8.7-r1`); defaults to `dev` for local builds |
 | `TARGETARCH` | Build arg | `amd64` | Target architecture (`amd64` or `arm64`, set automatically by Buildx) |
 
 ---
@@ -141,12 +145,12 @@ docker run --rm aws-signing-helper:local version
 
 ---
 
-## CI / Image Tags & Native Packages
+## CI / Versioning & Native Packages
 
-The workflow in `.github/workflows/build.yml` runs on both **Gitea Actions** and **GitHub Actions** (publishing to the Gitea Container Registry or GHCR automatically):
+Releases use `<SIGNING_HELPER_VERSION>-r<N>` packaging revisions (`v1.8.7-r1`, `v1.8.7-r2`, `v1.8.8-r1`):
 
-- Pushes to `main` and weekly scheduled security rebuilds publish container tags `:<SIGNING_HELPER_VERSION>`, `:<MAJOR.MINOR>`, `:<MAJOR>`, and `:latest`.
-- Git tags (`v*`) publish the tag version in addition to the helper version tags (pre-release tags only publish their exact tag).
-- On **GitHub Actions**, non-PR builds on `main` (and stable `v*` tags) also publish multi-arch native bundles (`aws-signing-helper-linux-amd64.bin`, `aws-signing-helper-linux-arm64.bin`, `aws-signing-helper.sh`, and `SHA256SUMS`) to rolling GitHub Releases (`channel-<MAJOR>`, `channel-<MAJOR.MINOR>`, plus exact `v*` tags), skipping upload when `SHA256SUMS` is unchanged.
-- On **Gitea Actions**, non-PR builds publish the Linux `amd64` native bundle (`aws-signing-helper-linux-amd64.bin`, `aws-signing-helper.sh`, and `SHA256SUMS`) to the Gitea Generic Package Registry under `<SIGNING_HELPER_VERSION>`, `<MAJOR.MINOR>`, `<MAJOR>`, and `latest`, skipping upload when `SHA256SUMS` is unchanged.
-- Pull requests build and smoke-test the image without pushing.
+- **Revision bumping:** Any change to `SHA256SUMS` (upstream `aws_signing_helper` bump or wrapper edit) automatically cuts the next immutable `v<SIGNING_HELPER_VERSION>-r<N>` tag on `main` (resetting to `r1` when `SIGNING_HELPER_VERSION` changes). Commits that don't change `SHA256SUMS` (docs-only edits, weekly Debian base-image rebuilds) refresh the container image without cutting a redundant release.
+- **Container & Gitea Generic Package channels:** `1.8.7-r1`, `1.8.7`, `1.8`, `1`, and `latest`.
+- **Gitea Actions:** Publishes container + Linux `amd64` Generic Package, cuts `v<SIGNING_HELPER_VERSION>-r<N>` when `SHA256SUMS` changes, and (when `MIRROR_TOKEN` + `MIRROR_REPO` are configured) atomically mirrors only `main` and `v*` release tags to GitHub without exposing internal PR branches.
+- **GitHub Actions:** `v*` tags create immutable multi-arch GitHub Releases (`aws-signing-helper-linux-amd64.bin`, `aws-signing-helper-linux-arm64.bin`, `aws-signing-helper.sh`, `SHA256SUMS`) and deploy `channels.txt` (`key=value`) to GitHub Pages. *(One-time repo setup: set **Settings → Pages → Source** to **GitHub Actions**, and under **Settings → Environments → `github-pages` → Deployment branches and tags**, allow tag pattern `v*` in addition to `main`.)*
+- **Pull requests:** Build and smoke-test the image and entrypoint without pushing.

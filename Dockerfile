@@ -4,12 +4,8 @@ ARG TARGETARCH=amd64
 # renovate: datasource=github-releases depName=aws/rolesanywhere-credential-helper
 ARG SIGNING_HELPER_VERSION=1.8.7
 
-LABEL org.opencontainers.image.title="aws-signing-helper" \
-      org.opencontainers.image.description="Slim container image for the AWS IAM Roles Anywhere signing helper with automatic PEM chain splitting" \
-      org.opencontainers.image.version="${SIGNING_HELPER_VERSION}" \
-      org.opencontainers.image.licenses="MIT"
-
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl tzdata \
     && case "${TARGETARCH}" in \
          amd64) HELPER_ARCH="X86_64" ;; \
          arm64) HELPER_ARCH="Aarch64" ;; \
@@ -27,5 +23,11 @@ RUN sed -i 's/\r$//' /usr/local/bin/aws-signing-helper \
 
 # Cap Go scheduler threads so container runs safely under strict pids_limit on high-core hosts.
 ENV GOMAXPROCS=2
+
+ARG PKG_REV=dev
+LABEL org.opencontainers.image.title="aws-signing-helper" \
+      org.opencontainers.image.description="Slim container image for the AWS IAM Roles Anywhere signing helper with automatic PEM chain splitting" \
+      org.opencontainers.image.version="${SIGNING_HELPER_VERSION}-${PKG_REV}" \
+      org.opencontainers.image.licenses="MIT"
 
 ENTRYPOINT ["/usr/local/bin/aws-signing-helper"]

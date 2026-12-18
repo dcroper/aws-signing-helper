@@ -1,0 +1,92 @@
+name: Sync Mirror to GitHub
+
+on:
+  schedule:
+    # Retry sync every 8 hours in case a push-time mirror failed transiently
+    - cron: "0 */8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Share the main publish concurrency group with build.yml so scheduled sync never
+# pushes main before smoke tests pass or collides with build.yml's own mirror push.
+concurrency:
+  group: aws-signing-helper-publish
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Sync main and missing v* release tags to GitHub
+        shell: bash
+        env:
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          MIRROR_REPO: ${{ vars.MIRROR_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MIRROR_TOKEN}" ] || [ -z "${MIRROR_REPO}" ]; then
+            echo "MIRROR_TOKEN or MIRROR_REPO not configured; skipping."
+            exit 0
+          fi
+          case "${MIRROR_TOKEN}" in
+            *$'\n'*|*$'\r'*)
+              echo "Error: MIRROR_TOKEN contains invalid newline characters" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "${MIRROR_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "Error: invalid MIRROR_REPO '${MIRROR_REPO}' (expected owner/repo)" >&2
+            exit 1
+          fi
+
+          REMOTE_URL="https://github.com/${MIRROR_REPO}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "${MIRROR_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_B64}"
+          gh_git() {
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git "$@"
+          }
+
+          # Query existing GitHub v* tags so a single diverged historical tag never wedges main/new tags.
+          declare -A REMOTE_TAGS=()
+          while IFS=$'\t' read -r sha ref; do
+            [ -n "${ref}" ] || continue
+            name="${ref#refs/tags/}"
+            name="${name%\^\{\}}"
+            REMOTE_TAGS["${name}"]="${sha}"
+          done < <(gh_git ls-remote --tags "${REMOTE_URL}" 'refs/tags/v*')
+
+          REFS=("HEAD:refs/heads/main")
+          DIVERGED=()
+          while IFS= read -r tag; do
+            [ -n "${tag}" ] || continue
+            if [ -z "${REMOTE_TAGS[${tag}]+set}" ]; then
+              REFS+=("refs/tags/${tag}:refs/tags/${tag}")
+            else
+              LOCAL_SHA="$(git rev-parse "refs/tags/${tag}^{commit}")"
+              if [ "${REMOTE_TAGS[${tag}]}" != "${LOCAL_SHA}" ]; then
+                DIVERGED+=("${tag} (local=${LOCAL_SHA:0:7}, github=${REMOTE_TAGS[${tag}]:0:7})")
+              fi
+            fi
+          done < <(git tag -l 'v*')
+
+          echo "Syncing ${#REFS[@]} ref(s) (main + new v* tags) -> ${MIRROR_REPO}..."
+          gh_git push --atomic "${REMOTE_URL}" "${REFS[@]}"
+
+          if [ "${#DIVERGED[@]}" -gt 0 ]; then
+            echo "Error: diverged historical tags detected on GitHub (main and new tags were still synced):" >&2
+            printf '  - %s\n' "${DIVERGED[@]}" >&2
+            exit 1
+          fi

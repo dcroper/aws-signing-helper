@@ -26,9 +26,12 @@ SCRIPT_NAME="$(basename -- "$SCRIPT_PATH")"
 
 load_config() {
   u_cfg="${AWS_SIGNING_HELPER_CONFIG:-${SCRIPT_DIR}/aws-signing-helper.conf}"
-  [ -r "$u_cfg" ] || return 0
+  [ -f "$u_cfg" ] && [ -r "$u_cfg" ] || return 0
 
   u_cfg_update_url_set=0; u_cfg_update_url=""
+  u_cfg_channels_url_set=0; u_cfg_channels_url=""
+  u_cfg_channel_set=0; u_cfg_channel=""
+  u_cfg_releases_url_set=0; u_cfg_releases_url=""
   u_cfg_auto_update_set=0; u_cfg_auto_update=""
   u_cfg_update_token_set=0; u_cfg_update_token=""
   u_cfg_update_arch_set=0; u_cfg_update_arch=""
@@ -51,6 +54,15 @@ load_config() {
         case "$u_key" in
           AWS_SIGNING_HELPER_UPDATE_URL)
             u_cfg_update_url_set=1; u_cfg_update_url="$u_val"
+            ;;
+          AWS_SIGNING_HELPER_CHANNELS_URL)
+            u_cfg_channels_url_set=1; u_cfg_channels_url="$u_val"
+            ;;
+          AWS_SIGNING_HELPER_CHANNEL)
+            u_cfg_channel_set=1; u_cfg_channel="$u_val"
+            ;;
+          AWS_SIGNING_HELPER_RELEASES_URL)
+            u_cfg_releases_url_set=1; u_cfg_releases_url="$u_val"
             ;;
           AWS_SIGNING_HELPER_AUTO_UPDATE)
             u_cfg_auto_update_set=1; u_cfg_auto_update="$u_val"
@@ -75,6 +87,15 @@ load_config() {
   # Last line in config file wins; pre-existing environment variables always take precedence.
   if [ "$u_cfg_update_url_set" -eq 1 ] && [ -z "${AWS_SIGNING_HELPER_UPDATE_URL+set}" ]; then
     AWS_SIGNING_HELPER_UPDATE_URL="$u_cfg_update_url"
+  fi
+  if [ "$u_cfg_channels_url_set" -eq 1 ] && [ -z "${AWS_SIGNING_HELPER_CHANNELS_URL+set}" ]; then
+    AWS_SIGNING_HELPER_CHANNELS_URL="$u_cfg_channels_url"
+  fi
+  if [ "$u_cfg_channel_set" -eq 1 ] && [ -z "${AWS_SIGNING_HELPER_CHANNEL+set}" ]; then
+    AWS_SIGNING_HELPER_CHANNEL="$u_cfg_channel"
+  fi
+  if [ "$u_cfg_releases_url_set" -eq 1 ] && [ -z "${AWS_SIGNING_HELPER_RELEASES_URL+set}" ]; then
+    AWS_SIGNING_HELPER_RELEASES_URL="$u_cfg_releases_url"
   fi
   if [ "$u_cfg_auto_update_set" -eq 1 ] && [ -z "${AWS_SIGNING_HELPER_AUTO_UPDATE+set}" ]; then
     AWS_SIGNING_HELPER_AUTO_UPDATE="$u_cfg_auto_update"
@@ -101,11 +122,8 @@ is_sha256() {
 }
 
 detect_arch() {
-  if [ -n "${AWS_SIGNING_HELPER_UPDATE_ARCH:-}" ]; then
-    printf '%s' "$AWS_SIGNING_HELPER_UPDATE_ARCH"
-    return 0
-  fi
-  case "$(uname -m)" in
+  u_raw_arch="${AWS_SIGNING_HELPER_UPDATE_ARCH:-$(uname -m)}"
+  case "$u_raw_arch" in
     x86_64|amd64) printf 'amd64' ;;
     aarch64|arm64) printf 'arm64' ;;
     *) return 1 ;;
@@ -118,7 +136,9 @@ is_container() {
 
 is_auto_update_enabled() {
   is_container && return 1
-  [ -n "${AWS_SIGNING_HELPER_UPDATE_URL:-}" ] || return 1
+  if [ -z "${AWS_SIGNING_HELPER_UPDATE_URL:-}" ] && [ -z "${AWS_SIGNING_HELPER_CHANNELS_URL:-}" ]; then
+    return 1
+  fi
   case "$(printf '%s' "${AWS_SIGNING_HELPER_AUTO_UPDATE:-true}" | tr '[:upper:]' '[:lower:]')" in
     false|0|no|off) return 1 ;;
     *) return 0 ;;
@@ -150,17 +170,25 @@ fetch_url() {
   u_url="$1"
   u_dest="$2"
   u_max_time="$3"
+  u_use_token="${4:-0}"
   u_proto_redir="=https,http"
   case "$u_url" in
     https://*) u_proto_redir="=https" ;;
   esac
-  if [ -n "${AWS_SIGNING_HELPER_UPDATE_TOKEN:-}" ]; then
+  if [ "$u_use_token" -eq 1 ] && [ -n "${AWS_SIGNING_HELPER_UPDATE_TOKEN:-}" ]; then
+    case "$u_url" in
+      https://*) ;;
+      *)
+        echo "Error: refusing to send AWS_SIGNING_HELPER_UPDATE_TOKEN over plaintext HTTP." >&2
+        return 1
+        ;;
+    esac
     if ! validate_token "$AWS_SIGNING_HELPER_UPDATE_TOKEN"; then
       echo "Error: AWS_SIGNING_HELPER_UPDATE_TOKEN contains invalid characters." >&2
       return 1
     fi
     printf 'header = "Authorization: token %s"\n' "$AWS_SIGNING_HELPER_UPDATE_TOKEN" \
-      | curl -fsSL --proto '=https,http' --proto-redir "$u_proto_redir" \
+      | curl -fsSL --proto '=https' --proto-redir '=https' \
         --connect-timeout 5 --max-time "$u_max_time" \
         -K - -o "$u_dest" -- "$u_url"
   else
@@ -176,6 +204,30 @@ cleanup_update_temps() {
   done
 }
 
+# Parse a plain-text `key=value` channels file (e.g. `1=v1.8.7-r1`).
+resolve_channel_tag() {
+  u_chan_file="$1"
+  u_chan="$2"
+  U_CHAN="$u_chan" awk -F= '
+    {
+      sub(/\r$/, "", $0)
+      if ($0 ~ /^[[:space:]]*(#|$)/) next
+      if ($1 == ENVIRON["U_CHAN"]) {
+        print $2
+        exit
+      }
+    }
+  ' "$u_chan_file"
+}
+
+validate_release_tag() {
+  case "$1" in
+    ""|*[!0-9A-Za-z._+-]*) return 1 ;;
+    .*|*..*) return 1 ;;
+  esac
+  return 0
+}
+
 # Returns 0 if already up to date, 10 if updated, 1 on failure.
 # NOTE: Always checks command results explicitly because callers invoke via `|| u_rc=$?`
 # (which disables `set -e` inside the function in POSIX sh).
@@ -187,12 +239,23 @@ perform_self_update() {
 
   u_base_url="${AWS_SIGNING_HELPER_UPDATE_URL:-}"
   u_base_url="${u_base_url%/}"
-  if [ -z "$u_base_url" ]; then
-    echo "Error: AWS_SIGNING_HELPER_UPDATE_URL is not configured." >&2
+  u_channels_url="${AWS_SIGNING_HELPER_CHANNELS_URL:-}"
+  u_channel="${AWS_SIGNING_HELPER_CHANNEL:-1}"
+  u_send_token=0
+  if [ -n "$u_base_url" ]; then
+    u_send_token=1
+  fi
+
+  if [ -z "$u_base_url" ] && [ -z "$u_channels_url" ]; then
+    echo "Error: neither AWS_SIGNING_HELPER_UPDATE_URL nor AWS_SIGNING_HELPER_CHANNELS_URL is configured." >&2
     return 1
   fi
-  if ! validate_update_url "$u_base_url"; then
+  if [ -n "$u_base_url" ] && ! validate_update_url "$u_base_url"; then
     echo "Error: AWS_SIGNING_HELPER_UPDATE_URL must be an http:// or https:// URL." >&2
+    return 1
+  fi
+  if [ -z "$u_base_url" ] && ! validate_update_url "$u_channels_url"; then
+    echo "Error: AWS_SIGNING_HELPER_CHANNELS_URL must be an http:// or https:// URL." >&2
     return 1
   fi
   if ! command -v curl >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1; then
@@ -204,7 +267,7 @@ perform_self_update() {
     return 1
   fi
   if ! u_arch="$(detect_arch)"; then
-    echo "Error: unsupported architecture '$(uname -m)'." >&2
+    echo "Error: unsupported architecture '${AWS_SIGNING_HELPER_UPDATE_ARCH:-$(uname -m)}'." >&2
     return 1
   fi
 
@@ -231,14 +294,41 @@ perform_self_update() {
   trap 'cleanup_update_temps; exit 143' TERM
   trap 'cleanup_update_temps; exit 129' HUP
 
-  if ! fetch_url "${u_base_url}/SHA256SUMS" "$u_sums" 15; then
+  # When AWS_SIGNING_HELPER_UPDATE_URL is not set directly, resolve the immutable release tag
+  # for AWS_SIGNING_HELPER_CHANNEL from channels.txt (e.g. GitHub Pages).
+  if [ -z "$u_base_url" ]; then
+    u_channels_file="${u_stage}/channels.txt"
+    if ! fetch_url "$u_channels_url" "$u_channels_file" 15 0; then
+      cleanup_update_temps
+      trap - INT TERM HUP
+      return 1
+    fi
+    u_rel_tag="$(resolve_channel_tag "$u_channels_file" "$u_channel")" || u_rel_tag=""
+    if ! validate_release_tag "$u_rel_tag"; then
+      echo "Error: channel '${u_channel}' not found in '${u_channels_url}'." >&2
+      cleanup_update_temps
+      trap - INT TERM HUP
+      return 1
+    fi
+    u_rel_base="${AWS_SIGNING_HELPER_RELEASES_URL:-https://github.com/dcroper/aws-signing-helper/releases/download}"
+    u_rel_base="${u_rel_base%/}"
+    if ! validate_update_url "$u_rel_base"; then
+      echo "Error: invalid AWS_SIGNING_HELPER_RELEASES_URL." >&2
+      cleanup_update_temps
+      trap - INT TERM HUP
+      return 1
+    fi
+    u_base_url="${u_rel_base}/${u_rel_tag}"
+  fi
+
+  if ! fetch_url "${u_base_url}/SHA256SUMS" "$u_sums" 15 "$u_send_token"; then
     cleanup_update_temps
     trap - INT TERM HUP
     return 1
   fi
 
-  u_exp_bin_sha="$(awk -v f="$u_bin_asset" '{ sub(/\r$/, "", $2); sub(/^\*/, "", $2); if ($2 == f) { print tolower($1); exit } }' "$u_sums")" || u_exp_bin_sha=""
-  u_exp_sh_sha="$(awk -v f="$u_sh_asset" '{ sub(/\r$/, "", $2); sub(/^\*/, "", $2); if ($2 == f) { print tolower($1); exit } }' "$u_sums")" || u_exp_sh_sha=""
+  u_exp_bin_sha="$(U_ASSET="$u_bin_asset" awk '{ sub(/\r$/, "", $2); sub(/^\*/, "", $2); if ($2 == ENVIRON["U_ASSET"]) { print tolower($1); exit } }' "$u_sums")" || u_exp_bin_sha=""
+  u_exp_sh_sha="$(U_ASSET="$u_sh_asset" awk '{ sub(/\r$/, "", $2); sub(/^\*/, "", $2); if ($2 == ENVIRON["U_ASSET"]) { print tolower($1); exit } }' "$u_sums")" || u_exp_sh_sha=""
   if ! is_sha256 "$u_exp_bin_sha" || ! is_sha256 "$u_exp_sh_sha"; then
     echo "Error: invalid SHA256SUMS from '${u_base_url}'." >&2
     cleanup_update_temps
@@ -261,8 +351,8 @@ perform_self_update() {
     return 0
   fi
 
-  if ! fetch_url "${u_base_url}/${u_bin_asset}" "${u_stage}/aws-signing-helper.bin" 60 \
-    || ! fetch_url "${u_base_url}/${u_sh_asset}" "${u_stage}/aws-signing-helper" 30; then
+  if ! fetch_url "${u_base_url}/${u_bin_asset}" "${u_stage}/aws-signing-helper.bin" 60 "$u_send_token" \
+    || ! fetch_url "${u_base_url}/${u_sh_asset}" "${u_stage}/aws-signing-helper" 30 "$u_send_token"; then
     cleanup_update_temps
     trap - INT TERM HUP
     return 1
@@ -332,10 +422,10 @@ perform_self_update() {
 
 load_config
 
-# Default native host updates to GitHub Releases channel-1 (1.x) unless explicitly
-# configured via environment variable or aws-signing-helper.conf.
-if [ -z "${AWS_SIGNING_HELPER_UPDATE_URL+set}" ]; then
-  AWS_SIGNING_HELPER_UPDATE_URL="https://github.com/dcroper/aws-signing-helper/releases/download/channel-1"
+# Default native host updates to GitHub Pages channels.txt (channel 1 -> immutable release)
+# unless AWS_SIGNING_HELPER_UPDATE_URL or AWS_SIGNING_HELPER_CHANNELS_URL is explicitly set.
+if [ -z "${AWS_SIGNING_HELPER_UPDATE_URL+set}" ] && [ -z "${AWS_SIGNING_HELPER_CHANNELS_URL+set}" ]; then
+  AWS_SIGNING_HELPER_CHANNELS_URL="https://dcroper.github.io/aws-signing-helper/channels.txt"
 fi
 
 if [ "${1:-}" = "self-update" ]; then
@@ -410,11 +500,14 @@ INTERMEDIATES_CERT="${CERT_TMP_DIR}/intermediates.crt"
 trap 'rm -rf "$CERT_TMP_DIR"' EXIT
 trap 'rm -rf "$CERT_TMP_DIR"; exit 130' INT
 trap 'rm -rf "$CERT_TMP_DIR"; exit 143' TERM
+trap 'rm -rf "$CERT_TMP_DIR"; exit 129' HUP
 
+# Only extract CERTIFICATE blocks (never copy private keys or other PEM blocks if present).
 awk -v leaf="$LEAF_CERT" -v inter="$INTERMEDIATES_CERT" '
-  /-----BEGIN CERTIFICATE-----/ { n++ }
-  n == 1 { print > leaf }
-  n >= 2 { print > inter }
+  /-----BEGIN CERTIFICATE-----/ { n++; in_cert = 1 }
+  in_cert && n == 1 { print > leaf }
+  in_cert && n >= 2 { print > inter }
+  /-----END CERTIFICATE-----/ { in_cert = 0 }
 ' "$BUNDLE"
 
 if [ ! -s "$LEAF_CERT" ]; then

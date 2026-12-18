@@ -17,7 +17,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+  group: aws-signing-helper-${{ (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/')) && github.ref || 'publish' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -26,6 +26,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 1 || 0 }}
+          fetch-tags: true
 
       - name: Resolve registry, image name, and helper version
         id: meta
@@ -47,33 +50,33 @@ jobs:
 
           PLATFORMS="${BUILD_PLATFORMS:-${DEFAULT_PLATFORMS}}"
           IMAGE_NAME="$(echo "${REGISTRY}/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          HELPER_VERSION="$(sed -n 's/^ARG SIGNING_HELPER_VERSION=//p' Dockerfile | head -n1 | tr -d '\r')"
-          HELPER_MAJOR="$(echo "${HELPER_VERSION}" | awk -F. '{print $1}')"
-          HELPER_MINOR="$(echo "${HELPER_VERSION}" | awk -F. '{print $1 "." $2}')"
-
-          if [ -z "${HELPER_VERSION}" ] || [ -z "${HELPER_MAJOR}" ] || [ -z "${HELPER_MINOR}" ]; then
-            echo "Failed to parse SIGNING_HELPER_VERSION from Dockerfile" >&2
+          HELPER_VERSION="$(sed -n 's/^ARG SIGNING_HELPER_VERSION=//p' Dockerfile | head -n1 | tr -d ' \t\r')"
+          if [[ ! "${HELPER_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            echo "Invalid SIGNING_HELPER_VERSION '${HELPER_VERSION}' in Dockerfile" >&2
             exit 1
           fi
+          HELPER_MAJOR="${BASH_REMATCH[1]}"
+          HELPER_MINOR="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
 
           SHOULD_PUSH="false"
           TAGS=""
           CHANNELS=""
-          GH_RELEASES=""
 
           if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
             if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
               SHOULD_PUSH="true"
               TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR},${IMAGE_NAME}:${HELPER_MAJOR},${IMAGE_NAME}:latest"
               CHANNELS="${HELPER_VERSION},${HELPER_MINOR},${HELPER_MAJOR},latest"
-              GH_RELEASES="channel-${HELPER_MAJOR},channel-${HELPER_MINOR}"
             elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
               SHOULD_PUSH="true"
               GIT_TAG="${GITHUB_REF#refs/tags/v}"
-              if [[ "${GIT_TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              if [[ "${GIT_TAG}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-r[0-9]+)?$ ]]; then
+                if [ "${BASH_REMATCH[1]}" != "${HELPER_VERSION}" ]; then
+                  echo "Error: tag 'v${GIT_TAG}' does not match Dockerfile SIGNING_HELPER_VERSION='${HELPER_VERSION}'." >&2
+                  exit 1
+                fi
                 TAGS="${IMAGE_NAME}:${HELPER_VERSION},${IMAGE_NAME}:${HELPER_MINOR},${IMAGE_NAME}:${HELPER_MAJOR}"
                 CHANNELS="${HELPER_VERSION},${HELPER_MINOR},${HELPER_MAJOR}"
-                GH_RELEASES="v${GIT_TAG},channel-${HELPER_MAJOR},channel-${HELPER_MINOR}"
                 if [ "${GIT_TAG}" != "${HELPER_VERSION}" ] && [ "${GIT_TAG}" != "${HELPER_MINOR}" ] && [ "${GIT_TAG}" != "${HELPER_MAJOR}" ]; then
                   TAGS="${TAGS},${IMAGE_NAME}:${GIT_TAG}"
                   CHANNELS="${CHANNELS},${GIT_TAG}"
@@ -82,7 +85,6 @@ jobs:
                 # Pre-release tags only publish their exact tag/channel without touching stable channels
                 TAGS="${IMAGE_NAME}:${GIT_TAG}"
                 CHANNELS="${GIT_TAG}"
-                GH_RELEASES="v${GIT_TAG}"
               fi
             fi
           fi
@@ -92,14 +94,14 @@ jobs:
             echo "platforms=${PLATFORMS}"
             echo "image=${IMAGE_NAME}"
             echo "helper_version=${HELPER_VERSION}"
+            echo "helper_major=${HELPER_MAJOR}"
             echo "tags=${TAGS}"
             echo "channels=${CHANNELS}"
-            echo "gh_releases=${GH_RELEASES}"
             echo "should_push=${SHOULD_PUSH}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Set up QEMU
-        if: steps.meta.outputs.should_push == 'true' && contains(steps.meta.outputs.platforms, ',')
+        if: steps.meta.outputs.should_push == 'true' && steps.meta.outputs.platforms != 'linux/amd64'
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
@@ -118,9 +120,17 @@ jobs:
         shell: bash
         env:
           HELPER_VERSION: ${{ steps.meta.outputs.helper_version }}
+          HELPER_MAJOR: ${{ steps.meta.outputs.helper_major }}
         run: |
           set -euo pipefail
           sh -n entrypoint.sh
+
+          # Verify entrypoint.sh default native channel matches Dockerfile major stream
+          DEFAULT_CHAN="$(sed -n 's/.*AWS_SIGNING_HELPER_CHANNEL:-\([^}]*\)}.*/\1/p' entrypoint.sh | head -n1)"
+          if [ "${DEFAULT_CHAN}" != "${HELPER_MAJOR}" ]; then
+            echo "Error: entrypoint.sh default channel '${DEFAULT_CHAN}' does not match major stream '${HELPER_MAJOR}'." >&2
+            exit 1
+          fi
 
           OUT="$(docker run --rm --read-only --tmpfs /tmp aws-signing-helper:smoke version)"
           echo "Helper version output: ${OUT}"
@@ -135,7 +145,7 @@ jobs:
           fi
           echo "${SELF_OUT}" | grep -Fq "disabled inside containers"
 
-          # Verify PEM bundle splitting, last-wins config loading, and native TMPDIR cleanup
+          # Verify PEM bundle splitting (ignoring non-cert blocks), last-wins config, and TMPDIR cleanup
           TEST_DIR="$(mktemp -d)"
           TMP_SUBDIR="${TEST_DIR}/tmp"
           mkdir -p "${TMP_SUBDIR}"
@@ -144,13 +154,27 @@ jobs:
           chmod 755 "${TEST_DIR}/aws-signing-helper"
           cat > "${TEST_DIR}/aws-signing-helper.bin" <<'EOF'
           #!/bin/sh
-          printf '%s\n' "$@"
+          for arg in "$@"; do
+            printf '%s\n' "$arg"
+            case "$arg" in
+              --certificate=*|--intermediates=*)
+                f="${arg#*=}"
+                if grep -q 'PRIVATE KEY' "$f"; then
+                  echo "ERROR: private key leaked into $f" >&2
+                  exit 1
+                fi
+                ;;
+            esac
+          done
           EOF
           chmod 755 "${TEST_DIR}/aws-signing-helper.bin"
           cat > "${TEST_DIR}/bundle.crt" <<'EOF'
           -----BEGIN CERTIFICATE-----
           TEVBRg==
           -----END CERTIFICATE-----
+          -----BEGIN PRIVATE KEY-----
+          U0VDUkVU
+          -----END PRIVATE KEY-----
           -----BEGIN CERTIFICATE-----
           SU5URVI=
           -----END CERTIFICATE-----
@@ -169,6 +193,121 @@ jobs:
             exit 1
           fi
 
+      - name: Resolve packaging revision (read-only)
+        id: rev
+        if: steps.meta.outputs.should_push == 'true'
+        shell: bash
+        env:
+          PACKAGE_TOKEN: ${{ secrets.REGISTRY_TOKEN || github.token }}
+          CHANNELS: ${{ steps.meta.outputs.channels }}
+          HELPER_VERSION: ${{ steps.meta.outputs.helper_version }}
+          BASE_TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE_NAME: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+
+          PKG_REV="dev"
+          CREATED_TAG=""
+          FINAL_TAGS="${BASE_TAGS}"
+          FINAL_CHANNELS="${CHANNELS}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            GIT_TAG="${GITHUB_REF#refs/tags/v}"
+            if [[ "${GIT_TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(r[0-9]+)$ ]]; then
+              PKG_REV="${BASH_REMATCH[1]}"
+            elif [[ "${GIT_TAG}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              PKG_REV="r0"
+            fi
+          else
+            # Find highest strictly numeric packaging revision for this upstream version
+            HELPER_VERSION_RE="${HELPER_VERSION//./\\.}"
+            MAX_REV=0
+            while IFS= read -r t; do
+              if [[ "${t}" =~ ^v${HELPER_VERSION_RE}-r([0-9]+)$ ]]; then
+                REV_NUM=$((10#${BASH_REMATCH[1]}))
+                if [ "${REV_NUM}" -gt "${MAX_REV}" ]; then
+                  MAX_REV="${REV_NUM}"
+                fi
+              fi
+            done < <(git tag -l "v${HELPER_VERSION}-r*")
+
+            if [ "${MAX_REV}" -gt 0 ]; then
+              PKG_REV="r${MAX_REV}"
+            fi
+
+            # On Gitea main, check if the native bundle SHA256SUMS changed (or no release tag exists yet)
+            if [ "${GITHUB_SERVER_URL}" != "https://github.com" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+              STAGE_DIR="$(mktemp -d)"
+              CID=""
+              cleanup() {
+                [ -n "${CID}" ] && docker rm -f "${CID}" >/dev/null 2>&1 || true
+                rm -rf "${STAGE_DIR}"
+              }
+              trap cleanup EXIT
+
+              CID="$(docker create aws-signing-helper:smoke)"
+              docker cp "${CID}:/usr/local/bin/aws-signing-helper.bin" "${STAGE_DIR}/aws-signing-helper-linux-amd64.bin"
+              docker cp "${CID}:/usr/local/bin/aws-signing-helper" "${STAGE_DIR}/aws-signing-helper.sh"
+              chmod 755 "${STAGE_DIR}/aws-signing-helper-linux-amd64.bin" "${STAGE_DIR}/aws-signing-helper.sh"
+              LOCAL_SUMS="$(cd "${STAGE_DIR}" && sha256sum aws-signing-helper-linux-amd64.bin aws-signing-helper.sh)"
+
+              PKG_NAME="$(echo "${GITHUB_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]')"
+              BASE_URL="${GITHUB_SERVER_URL%/}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/${PKG_NAME}"
+
+              case "${PACKAGE_TOKEN}" in
+                ""|*\"*|*\\*|*$'\n'*|*$'\r'*)
+                  echo "Error: PACKAGE_TOKEN is empty or contains invalid characters" >&2
+                  exit 1
+                  ;;
+              esac
+
+              UPDATED_ANY="false"
+              IFS=',' read -r -a CHECK_CHANNELS <<< "${CHANNELS}"
+              # Also check the latest tagged immutable channel so a half-failed previous publish
+              # (mutable channels uploaded before git push tag failed) still triggers tagging on retry.
+              if [ "${MAX_REV}" -gt 0 ]; then
+                CHECK_CHANNELS+=("${HELPER_VERSION}-r${MAX_REV}")
+              fi
+
+              for channel in "${CHECK_CHANNELS[@]}"; do
+                [ -n "${channel}" ] || continue
+                RESP_FILE="${STAGE_DIR}/remote_${channel}.sums"
+                HTTP_CODE="$(printf 'header = "Authorization: token %s"\n' "${PACKAGE_TOKEN}" \
+                  | curl --connect-timeout 10 --max-time 60 -K - -sS -o "${RESP_FILE}" -w '%{http_code}' \
+                    "${BASE_URL}/${channel}/SHA256SUMS")"
+                if [ "${HTTP_CODE}" = "404" ]; then
+                  UPDATED_ANY="true"
+                  break
+                elif [ "${HTTP_CODE}" = "200" ]; then
+                  REMOTE_SUMS="$(cat "${RESP_FILE}")"
+                  if [ "${REMOTE_SUMS}" != "${LOCAL_SUMS}" ]; then
+                    UPDATED_ANY="true"
+                    break
+                  fi
+                else
+                  echo "Error: unexpected HTTP ${HTTP_CODE} fetching ${BASE_URL}/${channel}/SHA256SUMS" >&2
+                  exit 1
+                fi
+              done
+
+              if [ "${UPDATED_ANY}" = "true" ] || [ "${MAX_REV}" -eq 0 ]; then
+                PKG_REV="r$((MAX_REV + 1))"
+                EXACT_VER="${HELPER_VERSION}-${PKG_REV}"
+                CREATED_TAG="v${EXACT_VER}"
+                FINAL_TAGS="${IMAGE_NAME}:${EXACT_VER},${FINAL_TAGS}"
+                FINAL_CHANNELS="${EXACT_VER},${FINAL_CHANNELS}"
+              fi
+            fi
+          fi
+
+          echo "Resolved PKG_REV=${PKG_REV}, CREATED_TAG=${CREATED_TAG:-<none>}"
+          {
+            echo "pkg_rev=${PKG_REV}"
+            echo "created_tag=${CREATED_TAG}"
+            echo "tags=${FINAL_TAGS}"
+            echo "channels=${FINAL_CHANNELS}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Log in to container registry
         if: steps.meta.outputs.should_push == 'true'
         uses: docker/login-action@v4
@@ -184,26 +323,27 @@ jobs:
           context: .
           platforms: ${{ steps.meta.outputs.platforms }}
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.rev.outputs.tags }}
+          build-args: |
+            PKG_REV=${{ steps.rev.outputs.pkg_rev }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Publish native binary bundle to Gitea Generic Package Registry
+      - name: Publish Gitea Generic Package and tag release
         if: steps.meta.outputs.should_push == 'true' && github.server_url != 'https://github.com'
         shell: bash
         env:
           PACKAGE_TOKEN: ${{ secrets.REGISTRY_TOKEN || github.token }}
-          CHANNELS: ${{ steps.meta.outputs.channels }}
+          CHANNELS: ${{ steps.rev.outputs.channels }}
+          CREATED_TAG: ${{ steps.rev.outputs.created_tag }}
         run: |
           set -euo pipefail
 
           STAGE_DIR="$(mktemp -d)"
           CID=""
           cleanup() {
-            if [ -n "${CID}" ]; then
-              docker rm -f "${CID}" >/dev/null 2>&1 || true
-            fi
+            [ -n "${CID}" ] && docker rm -f "${CID}" >/dev/null 2>&1 || true
             rm -rf "${STAGE_DIR}"
           }
           trap cleanup EXIT
@@ -218,17 +358,14 @@ jobs:
             sha256sum aws-signing-helper-linux-amd64.bin aws-signing-helper.sh > SHA256SUMS
           )
           cat "${STAGE_DIR}/SHA256SUMS"
+          LOCAL_SUMS="$(cat "${STAGE_DIR}/SHA256SUMS")"
 
           PKG_NAME="$(echo "${GITHUB_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]')"
           BASE_URL="${GITHUB_SERVER_URL%/}/api/packages/${GITHUB_REPOSITORY_OWNER}/generic/${PKG_NAME}"
 
-          if [ -z "${PACKAGE_TOKEN}" ]; then
-            echo "Error: PACKAGE_TOKEN is empty" >&2
-            exit 1
-          fi
           case "${PACKAGE_TOKEN}" in
-            *\"*|*\\*|*$'\n'*|*$'\r'*)
-              echo "Error: PACKAGE_TOKEN contains invalid characters" >&2
+            ""|*\"*|*\\*|*$'\n'*|*$'\r'*)
+              echo "Error: PACKAGE_TOKEN is empty or contains invalid characters" >&2
               exit 1
               ;;
           esac
@@ -241,11 +378,14 @@ jobs:
           IFS=',' read -r -a CHANNEL_LIST <<< "${CHANNELS}"
           for channel in "${CHANNEL_LIST[@]}"; do
             [ -n "${channel}" ] || continue
-            REMOTE_SUMS="$(curl_auth -fsS "${BASE_URL}/${channel}/SHA256SUMS" 2>/dev/null || true)"
-            LOCAL_SUMS="$(cat "${STAGE_DIR}/SHA256SUMS")"
-            if [ -n "${REMOTE_SUMS}" ] && [ "${REMOTE_SUMS}" = "${LOCAL_SUMS}" ]; then
+            RESP_FILE="${STAGE_DIR}/remote_${channel}.sums"
+            HTTP_GET="$(curl_auth -sS -o "${RESP_FILE}" -w '%{http_code}' "${BASE_URL}/${channel}/SHA256SUMS")"
+            if [ "${HTTP_GET}" = "200" ] && [ "$(cat "${RESP_FILE}")" = "${LOCAL_SUMS}" ]; then
               echo "Generic package channel '${channel}' already matches SHA256SUMS; skipping upload."
               continue
+            elif [ "${HTTP_GET}" != "200" ] && [ "${HTTP_GET}" != "404" ]; then
+              echo "Error: unexpected HTTP ${HTTP_GET} checking ${channel}/SHA256SUMS" >&2
+              exit 1
             fi
 
             echo "Publishing generic package channel '${channel}'..."
@@ -262,16 +402,81 @@ jobs:
             done
           done
 
-      - name: Publish native binary bundle to GitHub Releases
-        if: steps.meta.outputs.should_push == 'true' && github.server_url == 'https://github.com'
+          if [ -n "${CREATED_TAG}" ]; then
+            echo "Creating immutable release tag '${CREATED_TAG}' at ${GITHUB_SHA:0:7}..."
+            git tag "${CREATED_TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${CREATED_TAG}"
+          fi
+
+      - name: Mirror main and release tags to GitHub
+        if: steps.meta.outputs.should_push == 'true' && github.server_url != 'https://github.com'
+        continue-on-error: true
+        shell: bash
+        env:
+          CREATED_TAG: ${{ steps.rev.outputs.created_tag }}
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          MIRROR_REPO: ${{ vars.MIRROR_REPO }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${MIRROR_TOKEN}" ] || [ -z "${MIRROR_REPO}" ]; then
+            echo "MIRROR_TOKEN or MIRROR_REPO not configured; skipping GitHub mirror."
+            exit 0
+          fi
+          case "${MIRROR_TOKEN}" in
+            *$'\n'*|*$'\r'*)
+              echo "Error: MIRROR_TOKEN contains invalid newline characters" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "${MIRROR_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "Error: invalid MIRROR_REPO '${MIRROR_REPO}' (expected owner/repo)" >&2
+            exit 1
+          fi
+
+          REMOTE_URL="https://github.com/${MIRROR_REPO}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "${MIRROR_TOKEN}" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_B64}"
+          gh_git() {
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+              git "$@"
+          }
+
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            if [ -n "${CREATED_TAG}" ]; then
+              echo "Atomically mirroring main + ${CREATED_TAG} -> ${MIRROR_REPO}..."
+              gh_git push --atomic "${REMOTE_URL}" HEAD:refs/heads/main "refs/tags/${CREATED_TAG}:refs/tags/${CREATED_TAG}"
+            else
+              echo "Mirroring main -> ${MIRROR_REPO}..."
+              gh_git push "${REMOTE_URL}" HEAD:refs/heads/main
+            fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXISTING_GH="$(gh_git ls-remote --tags "${REMOTE_URL}" "${GITHUB_REF}" | awk '{print $1}')"
+            if [ -z "${EXISTING_GH}" ]; then
+              echo "Mirroring tag ${GITHUB_REF#refs/tags/} -> ${MIRROR_REPO}..."
+              gh_git push "${REMOTE_URL}" "HEAD:${GITHUB_REF}"
+            else
+              echo "Tag ${GITHUB_REF#refs/tags/} already exists on GitHub; skipping."
+            fi
+          fi
+
+      - name: Publish immutable native binary bundle to GitHub Releases
+        if: steps.meta.outputs.should_push == 'true' && github.server_url == 'https://github.com' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_RELEASES: ${{ steps.meta.outputs.gh_releases }}
           PLATFORMS: ${{ steps.meta.outputs.platforms }}
           HELPER_VERSION: ${{ steps.meta.outputs.helper_version }}
         run: |
           set -euo pipefail
+
+          REL_TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "${REL_TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release '${REL_TAG}' already exists (immutable); skipping."
+            exit 0
+          fi
 
           STAGE_DIR="$(mktemp -d)"
           CIDS=()
@@ -293,6 +498,9 @@ jobs:
 
           if [[ ",${PLATFORMS}," == *",linux/arm64,"* ]]; then
             docker buildx build --platform linux/arm64 --load -t aws-signing-helper:extract-arm64 .
+            ARM64_OUT="$(docker run --rm --platform linux/arm64 --read-only --tmpfs /tmp aws-signing-helper:extract-arm64 version)"
+            echo "arm64 helper version output: ${ARM64_OUT}"
+            echo "${ARM64_OUT}" | grep -F "${HELPER_VERSION}"
             CID_ARM64="$(docker create --platform linux/arm64 aws-signing-helper:extract-arm64)"
             CIDS+=("${CID_ARM64}")
             docker cp "${CID_ARM64}:/usr/local/bin/aws-signing-helper.bin" "${STAGE_DIR}/aws-signing-helper-linux-arm64.bin"
@@ -307,57 +515,91 @@ jobs:
             sha256sum "${ASSETS[@]}" > SHA256SUMS
           )
           cat "${STAGE_DIR}/SHA256SUMS"
-          LOCAL_SUMS="$(cat "${STAGE_DIR}/SHA256SUMS")"
 
-          IFS=',' read -r -a RELEASE_LIST <<< "${GH_RELEASES}"
-          for rel_tag in "${RELEASE_LIST[@]}"; do
-            [ -n "${rel_tag}" ] || continue
-
-            REMOTE_SUMS="$(gh release download "${rel_tag}" --pattern SHA256SUMS --output - 2>/dev/null || true)"
-            if [ -n "${REMOTE_SUMS}" ] && [ "${REMOTE_SUMS}" = "${LOCAL_SUMS}" ]; then
-              echo "GitHub Release '${rel_tag}' already matches SHA256SUMS; skipping upload."
-              continue
-            fi
-
-            IS_ROLLING="false"
-            IS_PRERELEASE="false"
-            if [[ "${rel_tag}" == channel-* ]]; then
-              IS_ROLLING="true"
-              TITLE="Native Channel ${rel_tag#channel-} (aws_signing_helper ${HELPER_VERSION})"
-              NOTES="Rolling native binary bundle for channel \`${rel_tag#channel-}\` (upstream \`aws_signing_helper\` \`${HELPER_VERSION}\`, commit \`${GITHUB_SHA:0:7}\`)."
-              git tag -f "${rel_tag}" "${GITHUB_SHA}"
-              git push --force origin "refs/tags/${rel_tag}"
-            else
-              TITLE="${rel_tag} (aws_signing_helper ${HELPER_VERSION})"
-              NOTES="Native binary bundle for \`${rel_tag}\` (upstream \`aws_signing_helper\` \`${HELPER_VERSION}\`)."
-              if [[ ! "${rel_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                IS_PRERELEASE="true"
-              fi
-            fi
-
-            UPLOAD_PATHS=()
-            for asset in "${ASSETS[@]}"; do
-              UPLOAD_PATHS+=("${STAGE_DIR}/${asset}")
-            done
-
-            if gh release view "${rel_tag}" >/dev/null 2>&1; then
-              echo "Updating GitHub Release '${rel_tag}'..."
-              # Upload binaries/wrapper first, then SHA256SUMS last so readers never observe a mismatch.
-              gh release upload "${rel_tag}" "${UPLOAD_PATHS[@]}" --clobber
-              gh release upload "${rel_tag}" "${STAGE_DIR}/SHA256SUMS" --clobber
-              EDIT_ARGS=(--title "${TITLE}" --notes "${NOTES}")
-              if [ "${IS_ROLLING}" = "true" ]; then
-                EDIT_ARGS+=(--latest=false)
-              fi
-              gh release edit "${rel_tag}" "${EDIT_ARGS[@]}"
-            else
-              echo "Creating GitHub Release '${rel_tag}'..."
-              CREATE_ARGS=(--title "${TITLE}" --notes "${NOTES}")
-              if [ "${IS_ROLLING}" = "true" ]; then
-                CREATE_ARGS+=(--latest=false)
-              elif [ "${IS_PRERELEASE}" = "true" ]; then
-                CREATE_ARGS+=(--prerelease)
-              fi
-              gh release create "${rel_tag}" "${UPLOAD_PATHS[@]}" "${STAGE_DIR}/SHA256SUMS" "${CREATE_ARGS[@]}"
-            fi
+          UPLOAD_PATHS=()
+          for asset in "${ASSETS[@]}"; do
+            UPLOAD_PATHS+=("${STAGE_DIR}/${asset}")
           done
+
+          CREATE_ARGS=(
+            --title "${REL_TAG} (aws_signing_helper ${HELPER_VERSION})"
+            --notes "Immutable native binary bundle for \`${REL_TAG}\` (upstream \`aws_signing_helper\` \`${HELPER_VERSION}\`, commit \`${GITHUB_SHA:0:7}\`)."
+          )
+          if [[ ! "${REL_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-r[0-9]+)?$ ]]; then
+            CREATE_ARGS+=(--prerelease)
+          fi
+
+          echo "Creating immutable GitHub Release '${REL_TAG}'..."
+          gh release create "${REL_TAG}" "${UPLOAD_PATHS[@]}" "${STAGE_DIR}/SHA256SUMS" "${CREATE_ARGS[@]}"
+
+  deploy-pages:
+    needs: build
+    if: github.server_url == 'https://github.com' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Generate channels.txt from immutable GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p _site
+
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" > releases.json
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          raw = json.loads(Path("releases.json").read_text())
+          releases = [item for page in raw for item in (page if isinstance(page, list) else [page])]
+
+          tag_re = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-r(\d+))?$")
+          best: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+
+          for rel in releases:
+              if rel.get("draft") or rel.get("prerelease"):
+                  continue
+              assets = rel.get("assets") or []
+              if not any(a.get("name") == "SHA256SUMS" for a in assets):
+                  continue
+              tag = rel.get("tag_name") or ""
+              m = tag_re.match(tag)
+              if not m:
+                  continue
+              maj, minor, pat, rev = (int(g or 0) for g in m.groups())
+              key = (maj, minor, pat, rev)
+              for channel in (f"{maj}", f"{maj}.{minor}", f"{maj}.{minor}.{pat}", "latest"):
+                  if channel not in best or key > best[channel][0]:
+                      best[channel] = (key, tag)
+
+          def sort_key(k: str) -> tuple[int, tuple[int, ...], str]:
+              if k == "latest":
+                  return (2, (), k)
+              nums = tuple(int(n) for n in k.split("."))
+              return (1, nums, k)
+
+          lines = [f"{k}={best[k][1]}" for k in sorted(best, key=sort_key)]
+          out = Path("_site/channels.txt")
+          out.write_text("\n".join(lines) + ("\n" if lines else ""))
+          print(out.read_text(), end="")
+          PY
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
