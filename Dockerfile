@@ -1,15 +1,15 @@
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 # renovate: datasource=github-releases depName=aws/rolesanywhere-credential-helper
 ARG SIGNING_HELPER_VERSION=1.8.7
 
 RUN DEBIAN_FRONTEND=noninteractive apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl tzdata \
-    && case "${TARGETARCH}" in \
+    && case "${TARGETARCH:-amd64}" in \
          amd64) HELPER_ARCH="X86_64" ;; \
          arm64) HELPER_ARCH="Aarch64" ;; \
-         *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+         *) echo "Unsupported TARGETARCH: ${TARGETARCH:-<empty>}" >&2; exit 1 ;; \
        esac \
     && curl -fsSL "https://rolesanywhere.amazonaws.com/releases/${SIGNING_HELPER_VERSION}/${HELPER_ARCH}/Linux/Amzn2023/aws_signing_helper" \
          -o /usr/local/bin/aws-signing-helper.bin \
