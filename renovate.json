@@ -46,13 +46,16 @@
       ]
     },
     {
-      "description": "Automerge base image digest pinning and security rebuild updates after CI passes",
+      "description": "Automerge base image digest pinning and weekly security rebuild updates",
       "matchManagers": [
         "dockerfile"
       ],
       "matchUpdateTypes": [
         "pinDigest",
         "digest"
+      ],
+      "schedule": [
+        "before 7am on monday"
       ],
       "automerge": true,
       "automergeType": "pr"
@@ -70,14 +73,17 @@
       "automergeType": "pr"
     },
     {
-      "description": "Automerge patch and minor workflow action updates",
+      "description": "Automerge grouped workflow action updates (including major-only tags) after 7-day soak",
       "matchManagers": [
         "github-actions"
       ],
       "matchUpdateTypes": [
         "patch",
-        "minor"
+        "minor",
+        "major"
       ],
+      "groupName": "github-actions",
+      "minimumReleaseAge": "7 days",
       "automerge": true,
       "automergeType": "pr"
     }
